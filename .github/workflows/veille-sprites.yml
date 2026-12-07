@@ -1,0 +1,185 @@
+name: Veille sprites Champions
+
+# Vérifie une fois par jour la catégorie Poképédia « Miniature Pokémon (Champions) »
+# (https://www.pokepedia.fr/Catégorie:Miniature_Pokémon_(Champions)).
+# Les sprites apparus depuis le dernier passage sont téléchargés en 120×120,
+# renommés « 120px-Menu_CP_XXXX-Forme.png », commités dans pokemons/, et une issue
+# est ouverte pour te prévenir. Un zip est joint à l'exécution.
+# La liste déjà vue est gardée dans .github/pokepedia-vus.txt.
+
+on:
+  schedule:
+    - cron: "17 7 * * *"   # tous les jours vers 8h17 (heure de Paris en hiver)
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Test seulement (vérifie l'accès à Poképédia, ne commite rien)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: veille-sprites
+  cancel-in-progress: false
+
+jobs:
+  veille:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: pip install --quiet pillow requests
+
+      - name: Chercher et télécharger les nouveaux sprites
+        id: veille
+        env:
+          TEST: ${{ inputs.test }}
+        run: |
+          python3 - <<'PY'
+          import io, os, re, time, unicodedata, requests
+          from PIL import Image
+
+          API = "https://www.pokepedia.fr/api.php"
+          CAT = "Catégorie:Miniature_Pokémon_(Champions)"
+          DEST, VUS, SIZE = "pokemons", ".github/pokepedia-vus.txt", 120
+          TEST = os.environ.get("TEST") == "true"
+          s = requests.Session()
+          s.headers["User-Agent"] = "PokeBase-veille-sprites/1.0 (github.com/ShinozVG/PokeBase)"
+          out = open(os.environ["GITHUB_OUTPUT"], "a")
+          nfc = lambda x: unicodedata.normalize("NFC", x)
+
+          def api(**p):
+              p.update(format="json", formatversion="2")
+              for essai in range(3):
+                  try:
+                      r = s.get(API, params=p, timeout=60); r.raise_for_status(); return r.json()
+                  except Exception as e:
+                      print(f"Essai {essai + 1} : {e}")
+                      if essai == 2: raise
+                      time.sleep(10)
+
+          def en_120(url):
+              r = s.get(url, timeout=60); r.raise_for_status()
+              img = Image.open(io.BytesIO(r.content)).convert("RGBA")
+              img.thumbnail((SIZE, SIZE), Image.LANCZOS)
+              fond = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+              fond.paste(img, ((SIZE - img.width) // 2, (SIZE - img.height) // 2))
+              return fond
+
+          def urls(titres):
+              res = {}
+              for i in range(0, len(titres), 50):
+                  d = api(action="query", prop="imageinfo", iiprop="url", titles="|".join(titres[i:i + 50]))
+                  for p in d["query"]["pages"]:
+                      info = (p.get("imageinfo") or [{}])[0]
+                      if info.get("url"): res[nfc(p["title"])] = info["url"]
+              return res
+
+          # 1. Tous les fichiers de la catégorie
+          titres, cont = [], {}
+          while True:
+              d = api(action="query", list="categorymembers", cmtitle=CAT, cmtype="file", cmlimit="500", **cont)
+              titres += [nfc(m["title"]) for m in d["query"]["categorymembers"]]
+              if "continue" not in d: break
+              cont = d["continue"]
+          print(f"{len(titres)} sprites sur Poképédia")
+
+          if TEST:
+              t = titres[0]; img = en_120(urls([t])[t])
+              print(f"TEST OK : liste lue, « {t} » téléchargé et converti en {img.size}")
+              out.write("nombre=0\n"); raise SystemExit(0)
+
+          # 2. « Fichier:Miniature 0006 Méga X Champions.png » -> « 120px-Menu_CP_0006-Mega_X.png »
+          FORMES = {"": "", "♂": "", "♀": "Female", "Méga": "Mega", "Méga X": "Mega_X",
+                    "Méga Y": "Mega_Y", "Méga Z": "Mega_Z", "Alola": "Alola", "Galar": "Galar",
+                    "Hisui": "Hisui", "Paldea Aquatique": "Paldea_Aqua",
+                    "Paldea Combative": "Paldea_Combat", "Paldea Flamboyante": "Paldea_Blaze"}
+          def nom_local(titre):
+              m = re.match(r"^Fichier:Miniature (\d{4}) ?(.*?) ?Champions\.png$", titre)
+              if not m: return None, False
+              num, forme = m.groups()
+              sur = forme in FORMES
+              suffixe = FORMES.get(forme, forme.replace(" ", "_"))
+              return nfc(f"120px-Menu_CP_{num}" + (f"-{suffixe}" if suffixe else "") + ".png"), sur
+
+          premier = not os.path.exists(VUS)
+          vus = set() if premier else set(nfc(l) for l in open(VUS, encoding="utf-8").read().splitlines())
+          existants = {nfc(f) for f in os.listdir(DEST)}
+          a_prendre, a_verifier, ignores = [], [], []
+          for t in titres:
+              if t in vus: continue
+              nom, sur = nom_local(t)
+              if not nom or nom in existants: continue
+              if premier and not sur:
+                  ignores.append(t); continue   # 1er passage : formes au nom incertain listées, pas téléchargées
+              a_prendre.append((t, nom, sur))
+          print(f"{len(a_prendre)} à télécharger" + (" (premier passage)" if premier else ""))
+
+          # 3. Téléchargement
+          ajoutes = []
+          liens = urls([t for t, _, _ in a_prendre]) if a_prendre else {}
+          for t, nom, sur in a_prendre:
+              if t not in liens: print("Pas d'URL pour", t); continue
+              en_120(liens[t]).save(os.path.join(DEST, nom), "PNG", optimize=True)
+              ajoutes.append(nom); print("Ajouté :", nom, "" if sur else "(nom à vérifier)")
+              if not sur: a_verifier.append(nom)
+              time.sleep(1)
+
+          open(VUS, "w", encoding="utf-8").write("\n".join(sorted(titres)) + "\n")
+          rt = os.environ["RUNNER_TEMP"]
+          open(f"{rt}/nouveaux.txt", "w", encoding="utf-8").write("\n".join(ajoutes))
+          open(f"{rt}/a-verifier.txt", "w", encoding="utf-8").write("\n".join(a_verifier))
+          open(f"{rt}/ignores.txt", "w", encoding="utf-8").write("\n".join(ignores))
+          out.write(f"nombre={len(ajoutes)}\n")
+          PY
+
+      - name: Commiter
+        if: inputs.test != true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898333+github-actions[bot]@users.noreply.github.com"
+          git add pokemons/ .github/pokepedia-vus.txt
+          if git diff --cached --quiet; then echo "Rien à commiter"; exit 0; fi
+          git commit -m "Veille Poképédia : ${{ steps.veille.outputs.nombre }} nouveau(x) sprite(s)"
+          git push
+
+      - name: Préparer le zip
+        if: steps.veille.outputs.nombre != '0'
+        run: |
+          mkdir -p "$RUNNER_TEMP/zip"
+          while read -r f; do cp "pokemons/$f" "$RUNNER_TEMP/zip/"; done < "$RUNNER_TEMP/nouveaux.txt"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.veille.outputs.nombre != '0'
+        with:
+          name: nouveaux-sprites-${{ github.run_number }}
+          path: ${{ runner.temp }}/zip/
+          retention-days: 90
+
+      - name: Te prévenir (issue GitHub)
+        if: steps.veille.outputs.nombre != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BASE="https://raw.githubusercontent.com/${{ github.repository }}/$(git rev-parse HEAD)/pokemons"
+          {
+            echo "**${{ steps.veille.outputs.nombre }} nouveau(x) sprite(s)** ajouté(s) dans \`pokemons/\` depuis [Poképédia](https://www.pokepedia.fr/Cat%C3%A9gorie:Miniature_Pok%C3%A9mon_(Champions))."
+            echo
+            echo "Zip : [exécution #${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) (section *Artifacts*)."
+            echo
+            while read -r f; do
+              enc=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))" "$f")
+              echo "<img src=\"$BASE/$enc\" width=\"60\"> \`$f\`  "
+            done < "$RUNNER_TEMP/nouveaux.txt"
+            if [ -s "$RUNNER_TEMP/a-verifier.txt" ]; then
+              echo; echo "⚠️ Forme au nom français, à renommer si besoin : $(paste -sd ' ' "$RUNNER_TEMP/a-verifier.txt")"
+            fi
+            if [ -s "$RUNNER_TEMP/ignores.txt" ]; then
+              echo; echo "<details><summary>Formes absentes du repo non téléchargées au premier passage (nom à confirmer)</summary>"
+              echo; sed 's/^/- /' "$RUNNER_TEMP/ignores.txt"; echo; echo "</details>"
+            fi
+          } > "$RUNNER_TEMP/issue.md"
+          gh issue create --title "🆕 ${{ steps.veille.outputs.nombre }} nouveau(x) sprite(s) Champions — $(date +%d/%m/%Y)" --body-file "$RUNNER_TEMP/issue.md"
